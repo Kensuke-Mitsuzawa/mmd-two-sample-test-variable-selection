@@ -2,6 +2,7 @@ import time
 import copy
 import logging
 import typing as ty
+from datetime import datetime
 from distributed import Client
 
 from ...mmd_estimator.mmd_estimator import BaseMmdEstimator
@@ -161,7 +162,11 @@ class RegAggregationVariableDetector(BaseVariableDetector):
         self.vram_safety_margin = vram_safety_margin
         self.device_id = device_id
         self.resume_checkpoint_saver = resume_checkpoint_saver
-        self.cv_experiment_name = cv_experiment_name
+        self.cv_experiment_name = (
+            cv_experiment_name
+            if cv_experiment_name is not None
+            else f"reg_aggregation-{datetime.now().isoformat()}"
+        )
         self.worker_fn = (
             worker_fn
             if worker_fn is not None
@@ -253,7 +258,7 @@ class RegAggregationVariableDetector(BaseVariableDetector):
             "save_split_weights": self.algorithm_parameters.save_split_weights,
         }
 
-        return RegAggregationDetectionResult(
+        detection_result = RegAggregationDetectionResult(
             selected_variables=selected_variables,
             aggregated_scores=aggregated_path_scores.aggregated_scores,
             regularization_path_weights=aggregated_path_scores.regularization_path_weights,
@@ -261,6 +266,22 @@ class RegAggregationVariableDetector(BaseVariableDetector):
             regularization_grid=self.algorithm_parameters.regularization_grid,
             execution_metadata=metadata,
         )
+
+        # 5. Log aggregated result if post-process handler is configured
+        if self.post_process_handler is not None:
+            agg_run_name = (
+                f"aggregated-{self.algorithm_parameters.selection_strategy}"
+                f"-{self.algorithm_parameters.weight_transformation}"
+                f"-tau_{self.algorithm_parameters.threshold}"
+            )
+            loggers = self.post_process_handler.initialize_logger(
+                run_name=agg_run_name,
+                group_name=self.cv_experiment_name,
+            )
+            self.post_process_handler.log(loggers=loggers, target_object=detection_result)
+        # end if
+
+        return detection_result
     # end def
 
     def _generate_task_requests(

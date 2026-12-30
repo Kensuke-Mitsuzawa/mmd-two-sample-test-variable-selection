@@ -43,6 +43,7 @@ def execute_optimization_task_reg_aggregation(
         Task execution result containing trained ARD weights and convergence metrics.
     """
     start_wall_time = time.time()
+    start_cpu_time = time.process_time()
     try:
         # 1. Deepcopy estimator and initialize ARD weights to ones
         estimator_copy = copy.deepcopy(request.estimator)
@@ -103,10 +104,13 @@ def execute_optimization_task_reg_aggregation(
         nan_ratio = trained_vars.training_stats.nan_ratio if trained_vars.training_stats else 0.0
         is_success = bool(nan_ratio is None or nan_ratio < 0.9)
         loss_final = 0.0
+        epoch_final = 0
         if trained_vars.trajectory_record_training and len(trained_vars.trajectory_record_training) > 0:
             loss_final = float(trained_vars.trajectory_record_training[-1].loss)
+            epoch_final = int(trained_vars.trajectory_record_training[-1].epoch)
         # end if
         execution_duration = time.time() - start_wall_time
+        execution_cpu_duration = time.process_time() - start_cpu_time
 
         return RegAggregationTaskResult(
             task_id=request.task_id,
@@ -116,10 +120,15 @@ def execute_optimization_task_reg_aggregation(
             trained_ard_weights=ard_weights_clamped,
             loss_final=loss_final,
             execution_time_seconds=execution_duration,
+            execution_time_cpu=execution_cpu_duration,
+            epoch=epoch_final,
+            training_parameter=train_params,
+            training_result=trained_vars,
         )
     except Exception as error:
         logger.error(f"Task {request.task_id} failed with error: {error}")
         execution_duration = time.time() - start_wall_time
+        execution_cpu_duration = time.process_time() - start_cpu_time
         dim_size = request.estimator.kernel_obj.ard_weights.shape[0]
         return RegAggregationTaskResult(
             task_id=request.task_id,
@@ -129,6 +138,10 @@ def execute_optimization_task_reg_aggregation(
             trained_ard_weights=[0.0] * dim_size,
             loss_final=0.0,
             execution_time_seconds=execution_duration,
+            execution_time_cpu=execution_cpu_duration,
+            epoch=0,
+            training_parameter=request.training_parameter,
+            training_result=None,
         )
     # end try
 # end def

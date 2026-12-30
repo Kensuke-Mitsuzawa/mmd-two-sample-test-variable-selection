@@ -171,7 +171,9 @@ AcceptableObjectType = ty.Union[
     "SubLearnerTrainingResult",
     "TrainedResultRegressionBasedVariableDetector",
     "_DaskFunctionReturn",
-    "InterpretableMmdTrainResult"
+    "InterpretableMmdTrainResult",
+    "RegAggregationTaskResult",
+    "RegAggregationDetectionResult",
 ]
 
     
@@ -452,6 +454,97 @@ class PostProcessLoggerHandler(object):
                 __weights = target_object.array_s_hat.numpy() if isinstance(target_object.array_s_hat, torch.Tensor) else np.array([])
                 self._log_artifacts(logger_oject, target_object.stable_s_hat, __weights)
             # end if
+        elif target_object.__class__.__name__ == "RegAggregationTaskResult":
+            __metric_obj = {
+                "is_success": 1 if target_object.is_success else 0,
+                "lambda_val": float(target_object.lambda_val),
+                "split_index": int(target_object.split_index),
+                "loss_final": float(target_object.loss_final),
+                "execution_time_wallclock": float(target_object.execution_time_seconds),
+                "execution_time_cpu": float(target_object.execution_time_cpu),
+                "epoch": int(target_object.epoch),
+            }
+            if target_object.training_parameter is not None:
+                __parameter_obj = asdict(target_object.training_parameter)
+            else:
+                __parameter_obj = {}
+            # end if
+            __parameter_obj["task_id"] = target_object.task_id
+
+            if target_object.training_result is not None:
+                if target_object.training_result.trajectory_record_training:
+                    self._log_optimization_trajectory(logger_oject, target_object.training_result)
+                # end if
+                self._log_summary(logger_oject, metric_object=__metric_obj, paramter_object=__parameter_obj)
+                if target_object.training_result.ard_weights_kernel_k is not None:
+                    __weights = target_object.training_result.ard_weights_kernel_k.detach().cpu().numpy()
+                    self._log_artifacts(logger_oject, [], __weights)
+                    self._log_plot(logger_oject, weights=__weights)
+                elif target_object.trained_ard_weights:
+                    __weights = np.array(target_object.trained_ard_weights)
+                    self._log_artifacts(logger_oject, [], __weights)
+                    self._log_plot(logger_oject, weights=__weights)
+                # end if
+            else:
+                self._log_summary(logger_oject, metric_object=__metric_obj, paramter_object=__parameter_obj)
+                if target_object.is_success and target_object.trained_ard_weights:
+                    __weights = np.array(target_object.trained_ard_weights)
+                    self._log_artifacts(logger_oject, [], __weights)
+                    self._log_plot(logger_oject, weights=__weights)
+                # end if
+            # end if
+        elif target_object.__class__.__name__ == "RegAggregationDetectionResult":
+            __metadata = target_object.execution_metadata or {}
+            __metric_obj: ty.Dict[str, ty.Any] = {
+                "n_selected_variables": len(target_object.selected_variables),
+            }
+            for __metric_key in ("execution_time_total_seconds", "num_tasks_total", "num_tasks_successful"):
+                if __metric_key in __metadata and __metadata[__metric_key] is not None:
+                    __metric_obj[__metric_key] = float(__metadata[__metric_key])
+                # end if
+            # end for
+
+            __parameter_obj: ty.Dict[str, ty.Any] = {
+                "regularization_grid": json.dumps(target_object.regularization_grid),
+            }
+            for __param_key in (
+                "threshold",
+                "selection_strategy",
+                "weight_transformation",
+                "train_accelerator",
+                "distributed_mode",
+                "save_split_weights",
+            ):
+                if __param_key in __metadata:
+                    __parameter_obj[__param_key] = __metadata[__param_key]
+                # end if
+            # end for
+            self._log_summary(logger_oject, metric_object=__metric_obj, paramter_object=__parameter_obj)
+
+            # visualization of bar plot.
+            if target_object.aggregated_scores:
+                __weights = np.array(target_object.aggregated_scores)
+                self._log_plot(logger_oject, __weights)
+            else:
+                __weights = np.array([])
+            # end if
+
+            # visualization of heatmap.
+            if target_object.regularization_path_weights and target_object.regularization_grid:
+                _label_lambdas = [f"{__lam:e}" for __lam in target_object.regularization_grid]
+                _xarray_heatmap = xr.DataArray(
+                    np.array(target_object.regularization_path_weights),
+                    dims=('lambda_label', 'dimension'),
+                    coords={'lambda_label': _label_lambdas},
+                )
+                _fig = px.imshow(_xarray_heatmap, color_continuous_scale='RdBu', origin='lower')
+                if isinstance(logger_oject, pytorch_lightning.loggers.MLFlowLogger):
+                    logger_oject.experiment.log_figure(run_id=logger_oject.run_id, figure=_fig, artifact_file='heatmap.html')
+                # end if
+            # end if
+
+            # information into JSON
+            self._log_artifacts(logger_oject, target_object.selected_variables, __weights)
         else:
             raise NotImplementedError("The input object is not supported.")
     

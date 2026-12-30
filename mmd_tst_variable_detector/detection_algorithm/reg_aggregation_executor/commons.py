@@ -70,6 +70,8 @@ class RegAggregationTaskRequest(BaseModel):
 class RegAggregationTaskResult(BaseModel):
     """Result of an individual regularized optimization task."""
 
+    model_config = ConfigDict(arbitrary_types_allowed=True)
+
     task_id: str = Field(description="Unique task identifier.")
     lambda_val: float = Field(description="L1 regularization parameter lambda used.")
     split_index: int = Field(default=0, description="Split index b.")
@@ -77,6 +79,21 @@ class RegAggregationTaskResult(BaseModel):
     trained_ard_weights: ty.List[float] = Field(description="Optimized ARD weight vector a_lambda as a float list.")
     loss_final: float = Field(default=0.0, description="Final training loss value.")
     execution_time_seconds: float = Field(default=0.0, description="Wall-clock execution duration in seconds.")
+    execution_time_cpu: float = Field(default=0.0, description="CPU execution duration in seconds.")
+    epoch: int = Field(default=0, description="Final training epoch reached.")
+    training_parameter: ty.Optional[ty.Any] = Field(
+        default=None,
+        description="InterpretableMmdTrainParameters used for this task.",
+    )
+    training_result: ty.Optional[ty.Any] = Field(
+        default=None,
+        description="InterpretableMmdTrainResult containing epoch trajectories and trained weights.",
+    )
+
+    def get_job_id_string(self) -> str:
+        """Return unique job identifier string for logger run naming."""
+        return self.task_id
+    # end def
 # end class
 
 
