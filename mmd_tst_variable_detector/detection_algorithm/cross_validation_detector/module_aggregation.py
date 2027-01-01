@@ -1,6 +1,7 @@
 import typing as ty
 import itertools
 import logging
+import math
 
 import torch
 
@@ -50,6 +51,28 @@ class PostAggregatorMmdAGG(object):
 
         self.minimum_guard_test_power_val = minimum_guard_test_power_val
         
+    @staticmethod
+    def _is_valid_sub_learner(result_container: SubEstimatorResultContainer) -> bool:
+        """Return True if the sub-learner has finite, non-empty ARD weights."""
+        if result_container.training_result is None:
+            return False
+        # end if
+        ard_weights = result_container.training_result.ard_weights_kernel_k
+        if ard_weights is None or ard_weights.numel() == 0:
+            logger.warning(
+                f"Excluding sub-learner {result_container.job_id} from CV aggregation: ARD weights are empty."
+            )
+            return False
+        # end if
+        if not bool(torch.isfinite(ard_weights).all().item()):
+            logger.warning(
+                f"Excluding sub-learner {result_container.job_id} from CV aggregation: ARD weights contain NaN/Inf."
+            )
+            return False
+        # end if
+        return True
+    # end def
+
     def __weight_score(self, array_value: torch.Tensor, weighting_mode: str, p_value: float, test_power_val: float) -> torch.Tensor:
         if test_power_val < 0.0:
             test_power_val = self.minimum_guard_test_power_val
@@ -95,8 +118,14 @@ class PostAggregatorMmdAGG(object):
                 __score = 0.0
             else:
                 assert __estimator_result.p_value_selected is not None, 'p_value_selected is None.'
-                # the scoring strategy: `p_value_min_test_power`
-                __score = __estimator_result.training_result.trajectory_record_validation[-1].ratio * (1 - __estimator_result.p_value_selected)
+                __ratio = __estimator_result.training_result.trajectory_record_validation[-1].ratio
+                __p_val = __estimator_result.p_value_selected
+                if not math.isfinite(__ratio) or not math.isfinite(__p_val):
+                    __score = 0.0
+                else:
+                    # the scoring strategy: `p_value_min_test_power`
+                    __score = __ratio * (1 - __p_val)
+                # end if
             # end if
             __seq_estimator_score.append([__estimator_result, __score])
         # end for
@@ -246,8 +275,6 @@ class PostAggregatorMmdAGG(object):
         (stability score matrix, `ty.List[SubEstimatorResultContainer]`, lambda_parameter_list_label)
         """
         size_ard_weights = self.__get_ard_weights_size(seq_trained_variables)
-        keys_aggregation_lambda = list(set([__key_obj.job_id.regularization for __key_obj in seq_trained_variables]))
-        stability_score = torch.zeros((len(keys_aggregation_lambda), size_ard_weights))
 
         func_sort = lambda training_result: training_result.job_id.regularization
         iter_g_obj = [
@@ -255,51 +282,78 @@ class PostAggregatorMmdAGG(object):
             for __trial_id, training_result
             in itertools.groupby(sorted(seq_trained_variables, key=func_sort), key=func_sort)]
         # a list to save the lambda label for the torch.Tensor.
-        seq_lambda_parameter_list_label = []
+        seq_lambda_parameter_list_label: ty.List[str] = []
+        seq_score_rows: ty.List[torch.Tensor] = []
 
-        for _lambda_index, _tuple_agg in enumerate(iter_g_obj):
+        for _tuple_agg in iter_g_obj:
             _lambda_label = str(_tuple_agg[0])
             seq_results: ty.List[SubEstimatorResultContainer] = _tuple_agg[1]
-            n_subsampling = len(seq_results)
 
             # array shape: (N, D).
             stability_variable = torch.zeros((len(seq_results), size_ard_weights))
+            n_valid_subsampling = 0
 
             # ---------------------------------------------------------
             # region: Aggregation per regularization parameter
 
             for i_sub_learner, result_container in enumerate(seq_results):
-                if result_container.training_result is None:
-                    # if the optimization is failed, the result is None.
+                if not self._is_valid_sub_learner(result_container):
                     continue
+                # end if
 
-                if score_value == 'ard':
-                    __array_value = torch.pow(result_container.training_result.ard_weights_kernel_k, 2) / torch.max(torch.pow(result_container.training_result.ard_weights_kernel_k, 2))
+                assert result_container.training_result is not None
+                assert isinstance(result_container.p_value_selected, float)
+                if not math.isfinite(result_container.p_value_selected):
+                    logger.warning(
+                        f"Excluding sub-learner {result_container.job_id} from CV aggregation: p_value_selected is non-finite."
+                    )
+                    continue
+                # end if
+
+                __ard_sq = torch.pow(result_container.training_result.ard_weights_kernel_k, 2)
+                __max_ard_sq = torch.max(__ard_sq)
+                if __max_ard_sq.item() == 0.0:
+                    __array_value = torch.zeros_like(__ard_sq)
+                elif score_value == 'ard':
+                    __array_value = __ard_sq / __max_ard_sq
                 elif score_value == 'variable':
-                    __array_value = get_frequency_tensor(torch.pow(result_container.training_result.ard_weights_kernel_k, 2))
+                    __array_value = get_frequency_tensor(__ard_sq)
                 else:
                     raise NotImplementedError()
                 # end if
 
                 # weighting
                 test_power_validation = result_container.training_result.trajectory_record_validation[-1].ratio
-                assert isinstance(result_container.p_value_selected, float)
+                if not math.isfinite(test_power_validation):
+                    test_power_validation = self.minimum_guard_test_power_val
+                # end if
                 __array_value = self.__weight_score(__array_value,
                                                     weighting_mode,
                                                     result_container.p_value_selected,
                                                     test_power_validation)
                 stability_variable[i_sub_learner, :] = __array_value
+                n_valid_subsampling += 1
             # endregion: end for
             # ---------------------------------------------------------
 
-            score_at_reg = torch.sum(stability_variable, axis=0) / n_subsampling  # type: ignore
+            if n_valid_subsampling == 0:
+                continue
+            # end if
+
+            score_at_reg = torch.sum(stability_variable, axis=0) / n_valid_subsampling  # type: ignore
 
             # 3. saving the record
-            stability_score[_lambda_index, :] = score_at_reg
-            
+            seq_score_rows.append(score_at_reg)
+
             # adding lambda label.
             seq_lambda_parameter_list_label.append(_lambda_label)
         # endregion: end for
+
+        if len(seq_score_rows) == 0:
+            stability_score = torch.zeros((0, size_ard_weights))
+        else:
+            stability_score = torch.stack(seq_score_rows, dim=0)
+        # end if
         return stability_score, seq_trained_variables, seq_lambda_parameter_list_label    
     
     def get_stability_score(
@@ -328,10 +382,10 @@ class PostAggregatorMmdAGG(object):
         score_value: If None, `CrossValidationAlgorithmParameter.score_value` is used.
         """
 
-        # comment: removing lambda parameters and its result where the training is failed with the Exception.
+        # comment: removing lambda parameters and its result where the training is failed or produced NaN/Inf ARD weights.
         __stack_sub_learner_training = [
             __learner_obj for __learner_obj in seq_trained_variables
-            if __learner_obj.training_result is not None]
+            if self._is_valid_sub_learner(__learner_obj)]
         # Do nothing when input is empty.
         if len(__stack_sub_learner_training) == 0:
             return CrossValidationAggregatedResult(
