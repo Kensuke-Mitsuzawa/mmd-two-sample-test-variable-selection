@@ -11,6 +11,7 @@ from torch.nn import Parameter
 
 from ..distance_module.base import BaseDistanceModule, DistanceContainer
 from ..datasets.base import BaseDataset
+from ..utils.sparse_utils import csr_collate_fn, csr_count_nonzero_diff
 from .commons import KernelMatrixObject
 
 from ..exceptions import SameDataException
@@ -332,8 +333,16 @@ class BaseKernelLengthScaleSettings(BaseKernel):
         :param y:
         :return: None.
         """
-        assert torch.isnan(x).sum() == 0, 'input data tensor has nan values.'
-        assert torch.isnan(y).sum() == 0, 'input data tensor has nan values.'
+        if x.is_sparse_csr:
+            assert torch.isnan(x.values()).sum() == 0, 'input data tensor has nan values.'
+        else:
+            assert torch.isnan(x).sum() == 0, 'input data tensor has nan values.'
+        # end if
+        if y.is_sparse_csr:
+            assert torch.isnan(y.values()).sum() == 0, 'input data tensor has nan values.'
+        else:
+            assert torch.isnan(y).sum() == 0, 'input data tensor has nan values.'
+        # end if
 
         if self.is_dimension_median_heuristic:
             __b = self._get_median_dim(x, y)
@@ -354,12 +363,20 @@ class BaseKernelLengthScaleSettings(BaseKernel):
         if dataset.is_dataset_on_ram():
             dataset = dataset.generate_dataset_on_ram()
         # end if
-        
-        loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size)
+
+        collate_fn = csr_collate_fn if dataset.is_sparse_csr() else None
+        loader = torch.utils.data.DataLoader(dataset, batch_size=batch_size, collate_fn=collate_fn)
         for x, y in loader:
-            if torch.count_nonzero(x - y) == 0:
-                kernel_module_logger.warning('X and Y are all same. Skip this iteration.')
-                continue
+            if x.is_sparse_csr or y.is_sparse_csr:
+                if csr_count_nonzero_diff(x, y) == 0:
+                    kernel_module_logger.warning('X and Y are all same. Skip this iteration.')
+                    continue
+                # end if
+            else:
+                if torch.count_nonzero(x - y) == 0:
+                    kernel_module_logger.warning('X and Y are all same. Skip this iteration.')
+                    continue
+                # end if
             # end if
             __x = x.detach()
             __y = y.detach()

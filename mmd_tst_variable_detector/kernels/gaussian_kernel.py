@@ -13,6 +13,13 @@ from ..datasets.base import BaseDataset
 
 from ..distance_module.base import BaseDistanceModule
 from ..distance_module.l2_distance import L2Distance, DistanceContainer
+from ..utils.sparse_utils import (
+    csr_cat_rows,
+    csr_count_nonzero_diff,
+    csr_get_column,
+    sparse_weighted_sq_l2_distance,
+    sparse_mean_sq_distance_per_dim,
+)
 from .base import (BaseKernelLengthScaleSettings, KernelMatrixObject)
 from .commons import (QuadraticKernelMatrixContainer, LinearKernelMatrixContainer)
 from .fused_gaussian_kernel import compute_fused_gaussian_kernel
@@ -202,6 +209,24 @@ class QuadraticKernelGaussianKernel(BaseKernelLengthScaleSettings):
         Returns:
             computed median
         """
+        if x.is_sparse_csr or y.is_sparse_csr:
+            with torch.no_grad():
+                samp_csr = csr_cat_rows([x, y])
+                alpha = self.ard_weights.detach().flatten().to(device=x.device) ** 2
+                d2_tensor = sparse_weighted_sq_l2_distance(samp_csr, samp_csr, alpha)
+                d2 = d2_tensor.detach().cpu().numpy()
+            # end with
+            if self.heuristic_operation == 'median':
+                med_sqdist = np.median(d2[np.triu_indices_from(d2, k=1)])
+            elif self.heuristic_operation == 'mean':
+                med_sqdist = np.mean(d2[np.triu_indices_from(d2, k=1)])
+            else:
+                raise Exception(f'No heuristic_operation == {self.heuristic_operation}.')
+            # end if
+            bandwidth = np.sqrt(max(float(med_sqdist), 0.0) / 2.0)
+            return torch.tensor([bandwidth], dtype=self.ard_weights.dtype)
+        # end if
+
         x_projected = torch.mul(self.ard_weights, x)  # elementwise product of ARD weight and x
         y_projected = torch.mul(self.ard_weights, y)  # elementwise product of ARD weight and y
 
@@ -243,6 +268,58 @@ class QuadraticKernelGaussianKernel(BaseKernelLengthScaleSettings):
         Returns:
             Median heuristic term with M where M is a dimension size.
         """
+        if x.is_sparse_csr or y.is_sparse_csr:
+            if is_safe_guard_same_xy and csr_count_nonzero_diff(x, y) == 0:
+                return None
+            # end if
+            with torch.no_grad():
+                n_dimension = x.shape[1]
+                if self.heuristic_operation == 'mean':
+                    res_value = sparse_mean_sq_distance_per_dim(x, y, self.ard_weights)
+                elif self.heuristic_operation == 'median':
+                    median_heuristic = torch.zeros((n_dimension,), dtype=self.ard_weights.dtype)
+                    w_flat = self.ard_weights.detach().flatten()
+                    for __m in range(0, n_dimension):
+                        __x_col = csr_get_column(x, __m) * w_flat[__m]
+                        __y_col = csr_get_column(y, __m) * w_flat[__m]
+                        if torch.count_nonzero(__x_col) == 0 and torch.count_nonzero(__y_col) == 0:
+                            continue
+                        # end if
+                        __args_obj = DistributedFunctionArg(
+                            index_dimension=__m,
+                            n_dimension=n_dimension,
+                            x_projected_m=__x_col.reshape(-1, 1),
+                            y_projected_m=__y_col.reshape(-1, 1),
+                            heuristic_operation=self.heuristic_operation,
+                            distance_function=self.distance_module.compute_distance,
+                        )
+                        _, __gamma_m = compute_length_scale_dataset_dimension_d(__args_obj)
+                        median_heuristic[__m] = __gamma_m
+                    # end for
+                    res_value = torch.reshape(median_heuristic, self.ard_weights.shape)
+                else:
+                    raise Exception(f'heuristic_operation == {self.heuristic_operation} does not exist.')
+                # end if
+            # end with
+
+            if self.is_force_cutoff:
+                ratio_cutoff = self.ratio_cutoff if self.ratio_cutoff != -1 else 0.01
+                res_value = self.execute_force_cutoff(res_value, ratio_cutoff)
+            # end if
+
+            if is_completion_missing:
+                if len(x) < 50 and len(y) < 50:
+                    pass
+                else:
+                    assert torch.count_nonzero(res_value) > 0, \
+                        f'Kernel length scaling function encountered zero vales for all dimensions. Hint: changing kernel configuration to heuristic_operation="mean". Current heuristic_operation={self.heuristic_operation}'
+                    value_replace = torch.min(res_value[res_value != 0])
+                    res_value[res_value == 0] = value_replace
+                # end if
+            # end if
+            return res_value.detach()
+        # end if
+
         with torch.no_grad():
             if self.distance_module.coordinate_size == 1:
                 x_projected = torch.mul(self.ard_weights, x)  # elementwise product of ARD weight and x
@@ -350,15 +427,28 @@ class QuadraticKernelGaussianKernel(BaseKernelLengthScaleSettings):
                                       ) -> KernelMatrixObject:
         # comment: I do not maintain this method anymore. Multi-dim length scale is the default.
         # Basically, I do not need this method anymore.
-        x = torch.mul(self.ard_weights, x)
-        y = torch.mul(self.ard_weights, y)
-
         if bandwidth is None:
             bandwidth = self.bandwidth
             assert bandwidth is not None
         # end if
         sigma = torch.exp(bandwidth)
         gamma = torch.div(1, (2 * torch.pow(sigma, 2)))
+
+        if x.is_sparse_csr or y.is_sparse_csr:
+            alpha = gamma * torch.pow(self.ard_weights, 2)
+            d_xx = sparse_weighted_sq_l2_distance(x, x, alpha)
+            d_yy = sparse_weighted_sq_l2_distance(y, y, alpha)
+            d_xy = sparse_weighted_sq_l2_distance(x, y, alpha)
+            k_xx = torch.exp(-1 * d_xx)
+            k_yy = torch.exp(-1 * d_yy)
+            k_xy = torch.exp(-1 * d_xy)
+            k_container = QuadraticKernelMatrixContainer(k_xx, k_yy, k_xy)
+            return KernelMatrixObject(kernel_computation_type=self.kernel_computation_type, x_size=x.shape[0], y_size=y.shape[0],
+                                      kernel_matrix_container=k_container)
+        # end if
+
+        x = torch.mul(self.ard_weights, x)
+        y = torch.mul(self.ard_weights, y)
 
         # torch.t() is transpose function. torch.dot() is only for vectors. For 2nd tensors, "mm".
         # xx = torch.mm(x, torch.t(x))
@@ -386,6 +476,23 @@ class QuadraticKernelGaussianKernel(BaseKernelLengthScaleSettings):
             bandwidth = self.bandwidth
         # end if
         assert bandwidth is not None, 'bandwidth is None. Use set_length_scale(training_dataset) to set the bandwidth.'
+
+        if (x.is_sparse_csr or y.is_sparse_csr) and self.distance_module.coordinate_size == 1:
+            alpha = torch.div(torch.pow(self.ard_weights, 2), bandwidth)
+            d_xx = sparse_weighted_sq_l2_distance(x, x, alpha)
+            d_yy = sparse_weighted_sq_l2_distance(y, y, alpha)
+            d_xy = sparse_weighted_sq_l2_distance(x, y, alpha)
+            k_xx = torch.exp(-1 * d_xx)
+            k_yy = torch.exp(-1 * d_yy)
+            k_xy = torch.exp(-1 * d_xy)
+            k_container = QuadraticKernelMatrixContainer(k_xx, k_yy, k_xy)
+            return KernelMatrixObject(
+                kernel_computation_type=self.kernel_computation_type,
+                x_size=x.shape[0],
+                y_size=y.shape[0],
+                kernel_matrix_container=k_container,
+            )
+        # end if
         
         # # # Note: d_**_ard_gamma is L2-norm. Therefore, it should be square.
         # comment: previous implementation. Working correctly.       
@@ -532,6 +639,24 @@ class LinearMMDGaussianKernel(QuadraticKernelGaussianKernel):
         Returns:
             computed median
         """
+        if x.is_sparse_csr or y.is_sparse_csr:
+            with torch.no_grad():
+                samp_csr = csr_cat_rows([x, y])
+                alpha = self.ard_weights.detach().flatten().to(device=x.device) ** 2
+                d2_tensor = sparse_weighted_sq_l2_distance(samp_csr, samp_csr, alpha)
+                d2 = d2_tensor.detach().cpu().numpy()
+            # end with
+            if self.heuristic_operation == 'median':
+                med_sqdist = np.median(d2[np.triu_indices_from(d2, k=1)])
+            elif self.heuristic_operation == 'mean':
+                med_sqdist = np.mean(d2[np.triu_indices_from(d2, k=1)])
+            else:
+                raise Exception(f'No heuristic_operation == {self.heuristic_operation}.')
+            # end if
+            bandwidth = np.sqrt(max(float(med_sqdist), 0.0) / 2.0)
+            return torch.tensor([bandwidth], dtype=self.ard_weights.dtype)
+        # end if
+
         x_projected = torch.mul(self.ard_weights, x)  # elementwise product of ARD weight and x
         y_projected = torch.mul(self.ard_weights, y)  # elementwise product of ARD weight and y
 

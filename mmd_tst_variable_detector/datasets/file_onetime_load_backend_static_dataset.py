@@ -10,6 +10,16 @@ from .base import (
     TensorPair, 
     Return_split_train_and_test
 )
+from ..utils.sparse_utils import (
+    ModeMatrixType,
+    validate_mode_matrix,
+    to_sparse_1d_coo_tensor,
+    stack_1d_sparse_rows_to_csr,
+    clone_csr_tensor,
+    csr_get_row_as_coo,
+    csr_get_column,
+    coo_1d_select_indices,
+)
 
 
 class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSampleBasedDataset):
@@ -20,7 +30,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
                  key_name_array: str = 'array',
                  x: ty.Optional[torch.Tensor] = None,
                  y: ty.Optional[torch.Tensor] = None,
-                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None) -> None:
+                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None,
+                 mode_matrix: ModeMatrixType = "dense") -> None:
         """A dataset class for static data. When a input data is 2D-array, This dataset class returns a flatten 1D-array.
         This dataset holds just a file path until you call `load_file()` method. 
         Please call `load_file()` method before you use this dataset, ex. in Dask functions.
@@ -55,6 +66,7 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
         self._data_tensor_y: ty.Optional[torch.Tensor] = None
         
         self.selected_variables: ty.Optional[ty.Tuple[int,...]] = selected_variables
+        self.mode_matrix: ModeMatrixType = validate_mode_matrix(mode_matrix)
         # ------------------------------
         assert self._data_tensor_y is None, "self._data_tensor_y must be None."
     
@@ -125,6 +137,21 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
     def is_dataset_on_ram(self) -> bool:
         return True
     
+    def __deepcopy__(self, memo: ty.Dict[int, ty.Any]) -> "FileBackendOneTimeLoadStaticDataset":
+        cloned_x = clone_csr_tensor(self._data_tensor_x) if (self._data_tensor_x is not None and self._data_tensor_x.is_sparse_csr) else self._data_tensor_x
+        cloned_y = clone_csr_tensor(self._data_tensor_y) if (self._data_tensor_y is not None and self._data_tensor_y.is_sparse_csr) else self._data_tensor_y
+        return FileBackendOneTimeLoadStaticDataset(
+            path_pair_parent_dir=list(self.path_pair_parent_dir),
+            file_name_x=self.file_name_x,
+            file_name_y=self.file_name_y,
+            key_name_array=self.key_name_array,
+            x=cloned_x,
+            y=cloned_y,
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix,
+        )
+    # end def
+
     def copy_dataset(self) -> "FileBackendOneTimeLoadStaticDataset":
         """copy itself"""
         return FileBackendOneTimeLoadStaticDataset(
@@ -132,7 +159,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
             key_name_array=self.key_name_array,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
     
     def close(self):
         # delete non-pickle objects.
@@ -140,19 +168,34 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
 
     def get_samples_at_dimension_d(self, index_d: int) -> ty.Tuple[torch.Tensor, torch.Tensor]:
         """Return the samples at dimension d."""
+        if self.mode_matrix == "csr" and self._data_tensor_x is not None and self._data_tensor_y is not None:
+            return csr_get_column(self._data_tensor_x, index_d), csr_get_column(self._data_tensor_y, index_d)
+        # end if
         x_at_d = torch.zeros((len(self), ))
         y_at_d = torch.zeros((len(self), ))
         for idx in range(0, len(self)):
             __x, __y = self.__getitem__(idx)
-            x_at_d[idx] = __x[index_d]
-            y_at_d[idx] = __y[index_d]
+            if __x.is_sparse:
+                __x_coo = __x.coalesce()
+                __mask_x = __x_coo.indices()[0] == index_d
+                x_at_d[idx] = __x_coo.values()[__mask_x][0] if __mask_x.any() else 0.0
+            else:
+                x_at_d[idx] = __x[index_d]
+            # end if
+            if __y.is_sparse:
+                __y_coo = __y.coalesce()
+                __mask_y = __y_coo.indices()[0] == index_d
+                y_at_d[idx] = __y_coo.values()[__mask_y][0] if __mask_y.any() else 0.0
+            else:
+                y_at_d[idx] = __y[index_d]
+            # end if
         # end for
         return x_at_d, y_at_d
             
 
     def get_random_data_id(self, n_samples: int, random_seed: ty.Optional[int] = None) -> ty.List[int]:
         generator = self.get_torch_random_generator(random_seed)        
-        perm = torch.randperm(len(self._x), generator=generator)
+        perm = torch.randperm(len(self), generator=generator)
         idx = perm[:n_samples]
         return idx.tolist()
 
@@ -176,7 +219,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
             key_name_array=self.key_name_array,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
         return sub_data_index, sub_datset
 
     def get_bootstrap_dataset(self, 
@@ -203,6 +247,16 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
         assert self._data_tensor_x is not None, "self.x is None. You forgot to call `generate_dataset_on_ram()` method."
         assert self._data_tensor_y is not None, "self.y is None. You forgot to call `generate_dataset_on_ram()` method."
         
+        if self.mode_matrix == "csr":
+            tensor_x = csr_get_row_as_coo(self._data_tensor_x, index)
+            tensor_y = csr_get_row_as_coo(self._data_tensor_y, index)
+            if self.selected_variables is not None:
+                tensor_x = coo_1d_select_indices(tensor_x, list(self.selected_variables))
+                tensor_y = coo_1d_select_indices(tensor_y, list(self.selected_variables))
+            # end if
+            return tensor_x, tensor_y
+        # end if
+
         tensor_x = self._data_tensor_x[index]
         tensor_y = self._data_tensor_y[index]
 
@@ -228,6 +282,30 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
         ----------
             FileBackendOneTimeLoadStaticDataset
         """
+        if self.mode_matrix == "csr":
+            rows_x: ty.List[torch.Tensor] = []
+            rows_y: ty.List[torch.Tensor] = []
+            for _t_dir_file_path in self.__seq_xy_pairs:
+                assert _t_dir_file_path[0].exists(), f"File does not exist: {_t_dir_file_path[0]}"
+                assert _t_dir_file_path[1].exists(), f"File does not exist: {_t_dir_file_path[1]}"
+                d_x = torch.load(_t_dir_file_path[0].open('rb'))
+                d_y = torch.load(_t_dir_file_path[1].open('rb'))
+                rows_x.append(to_sparse_1d_coo_tensor(d_x[self.key_name_array]))
+                rows_y.append(to_sparse_1d_coo_tensor(d_y[self.key_name_array]))
+            # end for
+            _data_tensor_x = stack_1d_sparse_rows_to_csr(rows_x)
+            _data_tensor_y = stack_1d_sparse_rows_to_csr(rows_y)
+            return FileBackendOneTimeLoadStaticDataset(
+                path_pair_parent_dir=self.path_pair_parent_dir,
+                file_name_x=self.file_name_x,
+                file_name_y=self.file_name_y,
+                key_name_array=self.key_name_array,
+                x=_data_tensor_x,
+                y=_data_tensor_y,
+                selected_variables=self.selected_variables,
+                mode_matrix="csr")
+        # end if
+
         _d_size_x = self.get_dimension_flattened()
         _data_tensor_x = torch.zeros((len(self), _d_size_x))
         _data_tensor_y = torch.zeros((len(self), _d_size_x))
@@ -253,7 +331,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             key_name_array=self.key_name_array,
             x=_data_tensor_x,
             y=_data_tensor_y,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
 
     @staticmethod
     def flatten_matrix_to_vector(data: torch.Tensor, tensor_shape: str) -> torch.Tensor:
@@ -277,7 +356,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             key_name_array=self.key_name_array,
             selected_variables=selected_variables,
             x=self._data_tensor_x,
-            y=self._data_tensor_y
+            y=self._data_tensor_y,
+            mode_matrix=self.mode_matrix
         )
     
     
@@ -304,7 +384,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             key_name_array=self.key_name_array,
             selected_variables=self.selected_variables,
             x=self._data_tensor_x,
-            y=self._data_tensor_y
+            y=self._data_tensor_y,
+            mode_matrix=self.mode_matrix
         )
         
     def get_dimension_data_space(self) -> ty.Tuple[int, ...]:
@@ -364,7 +445,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             key_name_array=self.key_name_array,
             x=self._data_tensor_x,
             y=self._data_tensor_y,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
         dataset_test = FileBackendOneTimeLoadStaticDataset(
             path_pair_parent_dir=files_test,
             file_name_x=self.file_name_x,
@@ -372,7 +454,8 @@ class FileBackendOneTimeLoadStaticDataset(BaseFileBackendDataset, BaseStaticData
             key_name_array=self.key_name_array,
             x=self._data_tensor_x,
             y=self._data_tensor_y,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
         
         return Return_split_train_and_test(
             train_dataset=dataset_train,

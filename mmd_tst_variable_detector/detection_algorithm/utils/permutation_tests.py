@@ -375,7 +375,14 @@ def permutation_tests(
         
         # check if the given dataset is totally same or not.
         __t_xy = [__dataset.__getitem__(__i) for __i in range(len(__dataset))]
-        __avg_diff = np.sum([torch.count_nonzero(t[0] - t[1]) for t in __t_xy])
+        def _count_diff(a: torch.Tensor, b: torch.Tensor) -> int:
+            diff = a - b
+            if diff.is_sparse:
+                return int(torch.count_nonzero(diff.coalesce().values()).item())
+            # end if
+            return int(torch.count_nonzero(diff).item())
+        # end def
+        __avg_diff = np.sum([_count_diff(t[0], t[1]) for t in __t_xy])
         
         if __avg_diff == 0.0:
             logger.debug('X and Y are totally same. Check your data if you feel suspicious.')

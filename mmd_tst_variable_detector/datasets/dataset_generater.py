@@ -10,9 +10,11 @@ import dask.array
 from distributed import Client
 
 import numpy as np
+import scipy.sparse as sp
 import torch
 
 from ..logger_unit import handler
+from ..utils.sparse_utils import ModeMatrixType, validate_mode_matrix
 
 from .base import BaseDataset
 from .file_backend_static_dataset import FileBackendStaticDataset
@@ -115,7 +117,8 @@ class DatasetGenerater(object):
                  time_aggregation_per: ty.Optional[int] = 100,
                  key_name_array: ty.Optional[str] = 'array',
                  path_work_dir: ty.Optional[Path] = Path('/tmp/dataset_generater'),
-                 dataset_client: ty.Optional[Client] = None,):
+                 dataset_client: ty.Optional[Client] = None,
+                 mode_matrix: ModeMatrixType = "dense"):
         """
         Parameters
         ----------
@@ -172,6 +175,7 @@ class DatasetGenerater(object):
         self.time_slicing_per = time_slicing_per
         self.time_aggregation_per = time_aggregation_per
         self.key_name_array = key_name_array
+        self.mode_matrix: ModeMatrixType = validate_mode_matrix(mode_matrix)
         
         # used only when dataset_type_algorithm=time_slicing.
         if dataset_type_charactersitic == 'sensor_st':
@@ -185,7 +189,7 @@ class DatasetGenerater(object):
         else:
             self.path_work_dir = path_work_dir
         # end if
-        if isinstance(data_x, (np.ndarray, torch.Tensor)):
+        if isinstance(data_x, (np.ndarray, torch.Tensor)) or sp.issparse(data_x):
             # case of ram
             self.__validation_case_ram(data_x, data_y)
         elif isinstance(data_x, Path):
@@ -224,7 +228,7 @@ class DatasetGenerater(object):
     def __validation_case_ram(self, array_x, array_y):
         """Currently, thie case is for "ram", "static", "sample-based".
         """
-        assert isinstance(array_x, (np.ndarray, torch.Tensor)), 'data_x and data_y must be same type.'
+        assert isinstance(array_x, (np.ndarray, torch.Tensor)) or sp.issparse(array_x), 'data_x and data_y must be same type.'
         self.array_x = array_x
         self.array_y = array_y
         
@@ -253,9 +257,9 @@ class DatasetGenerater(object):
         
         # TODO dataset arguments
         if self.dataset_type_backend == 'file':
-            dataset = FileBackendStaticDataset(__x)
+            dataset = FileBackendStaticDataset(__x, mode_matrix=self.mode_matrix)
         elif self.dataset_type_backend == 'flexible-file':
-            dataset = FileBackendOneTimeLoadStaticDataset(__x)
+            dataset = FileBackendOneTimeLoadStaticDataset(__x, mode_matrix=self.mode_matrix)
         else:
             raise ValueError('Undefiend case. Aborting.')
         # end if
@@ -352,10 +356,10 @@ class DatasetGenerater(object):
             # end for
                     
             # TODO dataset arguments
-            dataset = FileBackendSensorSampleBasedDataset(stack_file_agg)
+            dataset = FileBackendSensorSampleBasedDataset(stack_file_agg, mode_matrix=self.mode_matrix)
         else:                    
             # TODO dataset arguments
-            dataset = FileBackendSensorSampleBasedDataset(__x)
+            dataset = FileBackendSensorSampleBasedDataset(__x, mode_matrix=self.mode_matrix)
         # end if
         dataset.run_files_validation()
         
@@ -672,17 +676,31 @@ class DatasetGenerater(object):
                 # TODO check data, np.ndarray or torch.Tensor
                 assert self.array_x is not None, 'self.array_x must be set.'
                 assert self.array_y is not None, 'self.array_y must be set.'
-                if isinstance(self.array_x, np.ndarray):
+                if sp.issparse(self.array_x):
+                    assert sp.issparse(self.array_y), 'self.array_x and self.array_y must be same type.'
+                    logger.info('Case: `SimpleDataset` dataset class (sparse).')
+                    dataset = SimpleDataset(
+                        self.array_x,
+                        self.array_y,
+                        mode_matrix=self.mode_matrix,
+                    )
+                    generated_datasets.append(dataset)
+                elif isinstance(self.array_x, np.ndarray):
                     assert isinstance(self.array_y, np.ndarray), 'self.array_x and self.array_y must be same type.'
                     logger.info('Case: `SimpleDataset` dataset class.')
                     dataset = SimpleDataset(
                         torch.from_numpy(self.array_x), 
-                        torch.from_numpy(self.array_y)
+                        torch.from_numpy(self.array_y),
+                        mode_matrix=self.mode_matrix,
                     )
                     generated_datasets.append(dataset)
                 elif isinstance(self.array_x, torch.Tensor):
                     assert isinstance(self.array_y, torch.Tensor), 'self.array_x and self.array_y must be same type.'
-                    dataset = SimpleDataset(self.array_x, self.array_y)
+                    dataset = SimpleDataset(
+                        self.array_x,
+                        self.array_y,
+                        mode_matrix=self.mode_matrix,
+                    )
                     generated_datasets.append(dataset)
                 else:
                     raise NotImplementedError()

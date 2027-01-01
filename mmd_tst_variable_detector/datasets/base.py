@@ -8,6 +8,8 @@ import random
 import torch
 import torch.utils.data
 
+from ..utils.sparse_utils import ModeMatrixType
+
 
 TensorPair = ty.Tuple[torch.Tensor, torch.Tensor]
 
@@ -26,6 +28,12 @@ class BaseDataset(torch.utils.data.Dataset, abc.ABC):
     _y: torch.Tensor
     _dimension_x: ty.Tuple[int,...]
     _dimension_y: ty.Tuple[int,...]
+    mode_matrix: ModeMatrixType = "dense"
+
+    def is_sparse_csr(self) -> bool:
+        """Return True if this dataset stores/yields matrices in CSR sparse mode."""
+        return getattr(self, "mode_matrix", "dense") == "csr"
+    # end def
 
     # --------------------------------------    
     

@@ -10,6 +10,12 @@ from .base import (
     TensorPair, 
     Return_split_train_and_test
 )
+from ..utils.sparse_utils import (
+    ModeMatrixType,
+    validate_mode_matrix,
+    to_sparse_1d_coo_tensor,
+    coo_1d_select_indices,
+)
 
 
 class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSampleBasedDataset):
@@ -18,7 +24,8 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
                  file_name_x: str = 'x.pt',
                  file_name_y: str = 'y.pt',
                  key_name_array: str = 'array',
-                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None) -> None:
+                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None,
+                 mode_matrix: ModeMatrixType = "dense") -> None:
         """A dataset class for static data. When a input data is 2D-array, This dataset class returns a flatten 1D-array.
         
         Parameters
@@ -51,6 +58,7 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
         self.tensor_shape = self.__get_array_shape()
         
         self.selected_variables = selected_variables
+        self.mode_matrix: ModeMatrixType = validate_mode_matrix(mode_matrix)
 
     # --------------------------------------
     # Private APIs.    
@@ -101,7 +109,8 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
             key_name_array=self.key_name_array,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
     
     def close(self):
         # delete non-pickle objects.
@@ -113,15 +122,27 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
         y_at_d = torch.zeros((len(self), ))
         for idx in range(0, len(self)):
             __x, __y = self.__getitem__(idx)
-            x_at_d[idx] = __x[index_d]
-            y_at_d[idx] = __y[index_d]
+            if __x.is_sparse:
+                __x_coo = __x.coalesce()
+                __mask_x = __x_coo.indices()[0] == index_d
+                x_at_d[idx] = __x_coo.values()[__mask_x][0] if __mask_x.any() else 0.0
+            else:
+                x_at_d[idx] = __x[index_d]
+            # end if
+            if __y.is_sparse:
+                __y_coo = __y.coalesce()
+                __mask_y = __y_coo.indices()[0] == index_d
+                y_at_d[idx] = __y_coo.values()[__mask_y][0] if __mask_y.any() else 0.0
+            else:
+                y_at_d[idx] = __y[index_d]
+            # end if
         # end for
         return x_at_d, y_at_d
             
 
     def get_random_data_id(self, n_samples: int, random_seed: ty.Optional[int] = None) -> ty.List[int]:
         generator = self.get_torch_random_generator(random_seed)
-        perm = torch.randperm(len(self._x), generator=generator)
+        perm = torch.randperm(len(self), generator=generator)
         idx = perm[:n_samples]
         return idx.tolist()
 
@@ -145,7 +166,8 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
             key_name_array=self.key_name_array,
-            selected_variables=self.selected_variables)
+            selected_variables=self.selected_variables,
+            mode_matrix=self.mode_matrix)
         return sub_data_index, sub_datset
 
     def get_bootstrap_dataset(self, seed: ty.Optional[int] = None) -> ty.Tuple[ty.Tuple[ty.List[int], ty.List[int]], "FileBackendStaticDataset"]:
@@ -171,6 +193,16 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
         
         d_x = torch.load(pair_xy_file[0].open('rb'))
         d_y = torch.load(pair_xy_file[1].open('rb'))
+
+        if self.mode_matrix == "csr":
+            tensor_x = to_sparse_1d_coo_tensor(d_x[self.key_name_array])
+            tensor_y = to_sparse_1d_coo_tensor(d_y[self.key_name_array])
+            if self.selected_variables is not None:
+                tensor_x = coo_1d_select_indices(tensor_x, list(self.selected_variables))
+                tensor_y = coo_1d_select_indices(tensor_y, list(self.selected_variables))
+            # end if
+            return tensor_x, tensor_y
+        # end if
 
         tensor_x = self.flatten_matrix_to_vector(d_x[self.key_name_array], self.tensor_shape)
         tensor_y = self.flatten_matrix_to_vector(d_y[self.key_name_array], self.tensor_shape)
@@ -205,7 +237,8 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
             key_name_array=self.key_name_array,
-            selected_variables=selected_variables
+            selected_variables=selected_variables,
+            mode_matrix=self.mode_matrix
         )
     
     def merge_new_dataset(self, dataset_obj: "FileBackendStaticDataset") -> "FileBackendStaticDataset":
@@ -226,7 +259,8 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
             path_pair_parent_dir=new_path_pair_parent_dir,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix
         )    
     
     def get_dimension_data_space(self) -> ty.Tuple[int, ...]:
@@ -282,12 +316,14 @@ class FileBackendStaticDataset(BaseFileBackendDataset, BaseStaticDataset, BaseSa
             path_pair_parent_dir=files_train,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array)
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix)
         dataset_test = FileBackendStaticDataset(
             path_pair_parent_dir=files_test,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array            
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix
         )
         
         return Return_split_train_and_test(

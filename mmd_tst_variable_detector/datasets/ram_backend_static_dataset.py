@@ -12,40 +12,66 @@ from .base import (
     BaseSampleBasedDataset,
     Return_split_train_and_test 
 )
+from ..utils.sparse_utils import (
+    ModeMatrixType,
+    validate_mode_matrix,
+    to_sparse_csr_tensor,
+    clone_csr_tensor,
+    csr_get_row_as_coo,
+    csr_row_slice,
+    csr_col_slice,
+    csr_get_column,
+    csr_cat_rows,
+)
 
 
 class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSampleBasedDataset):
     def __init__(self,
-                 x: torch.Tensor,
-                 y: torch.Tensor,
-                 variable_label: ty.Optional[str] = None):
+                 x: ty.Any,
+                 y: ty.Any,
+                 variable_label: ty.Optional[str] = None,
+                 mode_matrix: ModeMatrixType = "dense"):
         """A dataset container holding a pair of Z=(X, Y). This class corresponds to a variable Z_{XY}.
         The two variables X, Y should be supposed to pairs. Call `shuffle_data` method to generate a variable Z_{X \times Y}.
 
         :param x:
         :param y:
+        :param variable_label:
+        :param mode_matrix: Matrix storage/compute mode, either 'dense' or 'csr'.
         """
-        if isinstance(x, np.ndarray):
-            x = torch.from_numpy(x)
-        if isinstance(y, np.ndarray):
-            y = torch.from_numpy(y)
-        # end if
-
-        self.data_format_x = self.__check_data_form(x)
-        self.data_format_y = self.__check_data_form(y)
+        self.mode_matrix: ModeMatrixType = validate_mode_matrix(mode_matrix)
         self.variable_label = variable_label
 
-        # TODO
-        # assert len(x) == len(y), f'Not equal sample numbers. N(X)={len(x)} N(Y)={len(y)}'
+        if self.mode_matrix == "csr":
+            x = to_sparse_csr_tensor(x)
+            y = to_sparse_csr_tensor(y)
+            self.data_format_x = 'vector'
+            self.data_format_y = 'vector'
+            self.n_sample_x = x.shape[0]
+            self.n_sample_y = y.shape[0]
+            self._dimension_x = (x.shape[1],)
+            self._dimension_y = (y.shape[1],)
+            self._x = x
+            self._y = y
+        else:
+            if isinstance(x, np.ndarray):
+                x = torch.from_numpy(x)
+            if isinstance(y, np.ndarray):
+                y = torch.from_numpy(y)
+            # end if
 
-        self.n_sample_x = len(x)
-        self.n_sample_y = len(y)
+            self.data_format_x = self.__check_data_form(x)
+            self.data_format_y = self.__check_data_form(y)
 
-        self._dimension_x = self.__get_dimensions(x, self.data_format_x)
-        self._dimension_y = self.__get_dimensions(y, self.data_format_y)
+            self.n_sample_x = len(x)
+            self.n_sample_y = len(y)
 
-        self._x = x
-        self._y = y
+            self._dimension_x = self.__get_dimensions(x, self.data_format_x)
+            self._dimension_y = self.__get_dimensions(y, self.data_format_y)
+
+            self._x = x
+            self._y = y
+        # end if
 
     def close(self):
         pass
@@ -53,6 +79,10 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
     def __getitem__(self, idx: int) -> ty.Tuple[torch.Tensor, torch.Tensor]:
         idx_x = idx % self.n_sample_x
         idx_y = idx % self.n_sample_y
+
+        if self.mode_matrix == "csr":
+            return csr_get_row_as_coo(self._x, idx_x), csr_get_row_as_coo(self._y, idx_y)
+        # end if
 
         if self.data_format_x == 'vector':
             __x = self._x[idx_x]
@@ -75,6 +105,15 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
         return max(self.n_sample_x, self.n_sample_y)
 
     def get_all_samples(self) -> ty.Tuple[torch.Tensor, torch.Tensor]:
+        if self.mode_matrix == "csr":
+            if self.n_sample_x == self.n_sample_y:
+                return self._x, self._y
+            # end if
+            n_total = len(self)
+            idx_x = [__i % self.n_sample_x for __i in range(n_total)]
+            idx_y = [__i % self.n_sample_y for __i in range(n_total)]
+            return csr_row_slice(self._x, idx_x), csr_row_slice(self._y, idx_y)
+        # end if
         __seq_t_xy = [self.__getitem__(__i) for __i in range(len(self))]
         __seq_x = torch.stack([t[0] for t in __seq_t_xy])
         __seq_y = torch.stack([t[1] for t in __seq_t_xy])
@@ -82,6 +121,12 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
         return __seq_x, __seq_y
 
     def get_samples_at_dimension_d(self, index_d: int) -> ty.Tuple[torch.Tensor, torch.Tensor]:
+        if self.mode_matrix == "csr":
+            __x = csr_get_column(self._x, index_d)
+            __y = csr_get_column(self._y, index_d)
+            assert __x.shape[0] == __y.shape[0], f'Not equal sample numbers. N(X)={__x.shape[0]} N(Y)={__y.shape[0]}'
+            return __x, __y
+        # end if
         if self.data_format_x == 'vector':
             __x = self._x[:, index_d]
             __y = self._y[:, index_d]
@@ -121,6 +166,23 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
         else:
             raise NotImplementedError()
         
+    def __deepcopy__(self, memo: ty.Dict[int, ty.Any]) -> "RamBackendStaticDataset":
+        if self.mode_matrix == "csr":
+            return RamBackendStaticDataset(
+                x=clone_csr_tensor(self._x),
+                y=clone_csr_tensor(self._y),
+                variable_label=copy.deepcopy(self.variable_label, memo),
+                mode_matrix="csr",
+            )
+        # end if
+        return RamBackendStaticDataset(
+            x=copy.deepcopy(self._x, memo),
+            y=copy.deepcopy(self._y, memo),
+            variable_label=copy.deepcopy(self.variable_label, memo),
+            mode_matrix=self.mode_matrix,
+        )
+    # end def
+
     def copy_dataset(self) -> "SimpleDataset":
         return copy.deepcopy(self)
 
@@ -155,17 +217,23 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
     def merge_new_dataset(self, dataset_obj: "BaseDataset") -> "BaseDataset":
         assert type(self) == type(dataset_obj), f'Inconsistent dataset type. {type(self)} vs {type(dataset_obj)}'
         
+        if self.mode_matrix == "csr":
+            sample_whole_x = csr_cat_rows([self._x, dataset_obj._x])
+            sample_whole_y = csr_cat_rows([self._y, dataset_obj._y])
+            return SimpleDataset(sample_whole_x, sample_whole_y, mode_matrix="csr")
+        # end if
+
         sample_whole_x = torch.cat([self._x, dataset_obj._x], dim=0)
         sample_whole_y = torch.cat([self._y, dataset_obj._y], dim=0)
         
         new_sample_size = len(self) + len(dataset_obj)
         
-        return SimpleDataset(sample_whole_x, sample_whole_y)
+        return SimpleDataset(sample_whole_x, sample_whole_y, mode_matrix=self.mode_matrix)
 
     
     def get_random_data_id(self, n_samples: int, random_seed: ty.Optional[int] = None) -> ty.List[int]:
         generator = self.get_torch_random_generator(random_seed)
-        perm = torch.randperm(len(self._x), generator=generator)
+        perm = torch.randperm(self.n_sample_x, generator=generator)
         idx = perm[:n_samples]
         return idx.tolist()
 
@@ -180,8 +248,17 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
         else:
             sub_data_index = sample_ids
         # end if
+
+        if self.mode_matrix == "csr":
+            sub_datset = SimpleDataset(
+                csr_row_slice(self._x, sub_data_index),
+                csr_row_slice(self._y, sub_data_index),
+                mode_matrix="csr",
+            )
+            return sub_data_index, sub_datset
+        # end if
             
-        sub_datset = SimpleDataset(copy.deepcopy(self._x[sub_data_index, :]), copy.deepcopy(self._y[sub_data_index, :]))
+        sub_datset = SimpleDataset(copy.deepcopy(self._x[sub_data_index, :]), copy.deepcopy(self._y[sub_data_index, :]), mode_matrix=self.mode_matrix)
         return sub_data_index, sub_datset
 
     def get_bootstrap_dataset(self, seed: ty.Optional[int] = None) -> ty.Tuple[ty.Tuple[ty.List[int], ty.List[int]], "SimpleDataset"]:
@@ -189,14 +266,31 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
             seed = datetime.datetime.now().second
         # end if
         rng = np.random.RandomState(seed)
-        boot_sample_x_id = rng.choice(range(0, len(self._x)), size=len(self._x), replace=True)
-        boot_sample_y_id = rng.choice(range(0, len(self._y)), size=len(self._x), replace=True)
+        boot_sample_x_id = rng.choice(range(0, self.n_sample_x), size=self.n_sample_x, replace=True)
+        boot_sample_y_id = rng.choice(range(0, self.n_sample_y), size=self.n_sample_x, replace=True)
         sub_data_index = (boot_sample_x_id, boot_sample_y_id)
 
-        sub_datset = SimpleDataset(copy.deepcopy(self._x[boot_sample_x_id, :]), copy.deepcopy(self._y[boot_sample_y_id, :]))
+        if self.mode_matrix == "csr":
+            sub_datset = SimpleDataset(
+                csr_row_slice(self._x, boot_sample_x_id.tolist()),
+                csr_row_slice(self._y, boot_sample_y_id.tolist()),
+                mode_matrix="csr",
+            )
+            return sub_data_index, sub_datset
+        # end if
+
+        sub_datset = SimpleDataset(copy.deepcopy(self._x[boot_sample_x_id, :]), copy.deepcopy(self._y[boot_sample_y_id, :]), mode_matrix=self.mode_matrix)
         return sub_data_index, sub_datset
 
     def get_selected_variables_dataset(self, selected_variables: ty.List[int]) -> "SimpleDataset":
+        if self.mode_matrix == "csr":
+            selected_list = list(selected_variables)
+            return SimpleDataset(
+                csr_col_slice(self._x, selected_list),
+                csr_col_slice(self._y, selected_list),
+                mode_matrix="csr",
+            )
+        # end if
         seq_tuple_tensor_xy = [self.__getitem__(__i) for __i in range(self.__len__())]
         dim_x = self.get_dimension_flattened()
 
@@ -211,7 +305,7 @@ class RamBackendStaticDataset(BaseRamBackendDataset, BaseStaticDataset, BaseSamp
             y[__i_sample] = __y_vector
         # end for
 
-        return SimpleDataset(x[:, selected_variables], y[:, selected_variables])
+        return SimpleDataset(x[:, selected_variables], y[:, selected_variables], mode_matrix=self.mode_matrix)
 
     def split_train_and_test(self, 
                              train_ratio: float = 0.8, 

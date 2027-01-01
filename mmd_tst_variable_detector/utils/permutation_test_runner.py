@@ -15,6 +15,7 @@ from torch.utils.data import DataLoader
 from distributed import Client
 # comment: must be from `base`, otherwise circular import error occurs.
 from ..datasets.base import BaseDataset
+from .sparse_utils import csr_collate_fn
 
 
 TypeFunctionInOut = ty.Callable[[np.ndarray, np.ndarray], float]
@@ -88,11 +89,12 @@ class PermutationTest(object):
         batch_size: int = func_args.batch_size
         featre_weights: ty.Optional[np.ndarray] = func_args.featre_weights
         
-        data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True)
+        collate_fn = csr_collate_fn if dataset.is_sparse_csr() else None
+        data_loader = DataLoader(dataset, batch_size=batch_size, shuffle=True, collate_fn=collate_fn)
         batch_distance = []
         for batch in data_loader:
-            x_batch = batch[0]
-            y_batch = batch[1]
+            x_batch = batch[0].to_dense().cpu().numpy() if isinstance(batch[0], torch.Tensor) and (batch[0].is_sparse or batch[0].is_sparse_csr) else batch[0]
+            y_batch = batch[1].to_dense().cpu().numpy() if isinstance(batch[1], torch.Tensor) and (batch[1].is_sparse or batch[1].is_sparse_csr) else batch[1]
             z = np.concatenate([x_batch, y_batch], 0)  # SOLUTION
             if featre_weights is not None:
                 if len(z.shape) == 3:
@@ -150,16 +152,25 @@ class PermutationTest(object):
         return distance_mean
 
     @staticmethod
-    def __stack_tensor(seq_sample: ty.List[np.ndarray]) -> np.ndarray:
-        sample_shape = seq_sample[0].shape
-        
-        if len(sample_shape) == 1:        
-            if all(isinstance(_x, numpy.ndarray) for _x in seq_sample):
-                tensor_obj = np.vstack(seq_sample)
+    def __stack_tensor(seq_sample: ty.List[ty.Any]) -> np.ndarray:
+        converted = []
+        for _x in seq_sample:
+            if isinstance(_x, torch.Tensor):
+                if _x.is_sparse or _x.is_sparse_csr:
+                    converted.append(_x.to_dense().detach().cpu().numpy())
+                else:
+                    converted.append(_x.detach().cpu().numpy())
+                # end if
             else:
-                tensor_obj = np.vstack(seq_sample)
+                converted.append(_x)
+            # end if
+        # end for
+        sample_shape = converted[0].shape
+        
+        if len(sample_shape) == 1:
+            tensor_obj = np.vstack(converted)
         else:
-            tensor_obj = np.stack(seq_sample, axis=0)
+            tensor_obj = np.stack(converted, axis=0)
         # end if
         return tensor_obj
 
@@ -237,13 +248,16 @@ class PermutationTest(object):
         return statistics
         
     def __compute_statistic_batch(self, dataset: BaseDataset) -> float:
-        data_loader = DataLoader(dataset, batch_size=self.batch_size)
+        collate_fn = csr_collate_fn if dataset.is_sparse_csr() else None
+        data_loader = DataLoader(dataset, batch_size=self.batch_size, collate_fn=collate_fn)
         __i = 0
         statistics_batch = []
         with torch.no_grad():
             for batch in data_loader:
-                __x = batch[0].numpy().astype(np.float32)
-                __y = batch[1].numpy().astype(np.float32)
+                __bx = batch[0].to_dense() if (batch[0].is_sparse or batch[0].is_sparse_csr) else batch[0]
+                __by = batch[1].to_dense() if (batch[1].is_sparse or batch[1].is_sparse_csr) else batch[1]
+                __x = __bx.numpy().astype(np.float32)
+                __y = __by.numpy().astype(np.float32)
                 __statistics = self.func_distance(__x, __y)
                 # end if
                 statistics_batch.append(__statistics)

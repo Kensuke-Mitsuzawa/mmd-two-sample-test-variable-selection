@@ -33,6 +33,7 @@ from ..exceptions import OptimizationException
 from ..datasets.base import BaseDataset
 from ..kernels.base import BaseKernel
 from ..datasets.file_onetime_load_backend_static_dataset import FileBackendOneTimeLoadStaticDataset
+from ..utils.sparse_utils import csr_collate_fn
 
 from ..logger_unit import handler
 
@@ -213,12 +214,14 @@ class LegacyInterpretableMmdDetector(pl.LightningModule, BaseInterpretableMmdDet
         else:
             batch_size = self.training_parameter.batch_size
         # end if
+        collate_fn = csr_collate_fn if self.dataset_train.is_sparse_csr() else None
         return DataLoader(
             self.dataset_train,
             batch_size=batch_size,
             shuffle=self.is_shuffle_dataset,
             num_workers=self.training_parameter.n_workers_train_dataloader,
-            persistent_workers=self.training_parameter.dataloader_persistent_workers)
+            persistent_workers=self.training_parameter.dataloader_persistent_workers,
+            collate_fn=collate_fn)
 
     def val_dataloader(self):
         if self.training_parameter.batch_size == -1:
@@ -226,12 +229,14 @@ class LegacyInterpretableMmdDetector(pl.LightningModule, BaseInterpretableMmdDet
         else:
             batch_size = self.training_parameter.batch_size
         # end if
+        collate_fn = csr_collate_fn if self.dataset_validation.is_sparse_csr() else None
         return DataLoader(
             self.dataset_validation,
             batch_size=batch_size,
             shuffle=self.is_shuffle_dataset,
             num_workers=self.training_parameter.n_workers_validation_dataloader,
-            persistent_workers=self.training_parameter.dataloader_persistent_workers
+            persistent_workers=self.training_parameter.dataloader_persistent_workers,
+            collate_fn=collate_fn
         )
 
     def __check_initial_mmd(self, dataset: BaseDataset) -> float:
@@ -244,9 +249,11 @@ class LegacyInterpretableMmdDetector(pl.LightningModule, BaseInterpretableMmdDet
             batch_size = self.training_parameter.batch_size
         # end if
 
+        collate_fn = csr_collate_fn if dataset.is_sparse_csr() else None
         dataset_loader = DataLoader(
             dataset,
-            batch_size=batch_size
+            batch_size=batch_size,
+            collate_fn=collate_fn
         )
         __stack = []
         for x, y in dataset_loader:
@@ -663,13 +670,15 @@ class InterpretableMmdDetector(LegacyInterpretableMmdDetector):
         else:
             batch_size = self.training_parameter.batch_size
         # end if
+        is_csr = self.dataset_train.is_sparse_csr()
         return DataLoader(
             self.dataset_train,
             batch_size=batch_size,
             shuffle=self.is_shuffle_dataset,
             num_workers=self.training_parameter.n_workers_train_dataloader,
             persistent_workers=self.training_parameter.dataloader_persistent_workers,
-            pin_memory=(self.device.type == "cuda"),
+            pin_memory=(self.device.type == "cuda" and not is_csr),
+            collate_fn=(csr_collate_fn if is_csr else None),
         )
     # end def
 
@@ -679,13 +688,15 @@ class InterpretableMmdDetector(LegacyInterpretableMmdDetector):
         else:
             batch_size = self.training_parameter.batch_size
         # end if
+        is_csr = self.dataset_validation.is_sparse_csr()
         return DataLoader(
             self.dataset_validation,
             batch_size=batch_size,
             shuffle=self.is_shuffle_dataset,
             num_workers=self.training_parameter.n_workers_validation_dataloader,
             persistent_workers=self.training_parameter.dataloader_persistent_workers,
-            pin_memory=(self.device.type == "cuda"),
+            pin_memory=(self.device.type == "cuda" and not is_csr),
+            collate_fn=(csr_collate_fn if is_csr else None),
         )
     # end def
 

@@ -11,6 +11,11 @@ from .base import (
     TensorPair,
     Return_split_train_and_test
 )
+from ..utils.sparse_utils import (
+    ModeMatrixType,
+    validate_mode_matrix,
+    to_sparse_csr_tensor,
+)
 from ..logger_unit import handler
 
 
@@ -24,7 +29,8 @@ class FileBackendSensorSampleBasedDataset(BaseFileBackendDataset, BaseSensorSTDa
                  file_name_x: str = 'x.pt',
                  file_name_y: str = 'y.pt',
                  key_name_array: str = 'array',
-                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None) -> None:
+                 selected_variables: ty.Optional[ty.Tuple[int,...]] = None,
+                 mode_matrix: ModeMatrixType = "dense") -> None:
         """A dataset class for sensor data, sample-based algorithm.
         
         Under `path_pair_parent_dir` parent directory, there must be a set of sub-directories.
@@ -59,6 +65,7 @@ class FileBackendSensorSampleBasedDataset(BaseFileBackendDataset, BaseSensorSTDa
         self.__seq_xy_pairs = self._get_list_pairs()
     
         self.selected_variables = selected_variables
+        self.mode_matrix: ModeMatrixType = validate_mode_matrix(mode_matrix)
 
     # --------------------------------------
     # Private APIs.    
@@ -136,6 +143,11 @@ class FileBackendSensorSampleBasedDataset(BaseFileBackendDataset, BaseSensorSTDa
             tensor_y = tensor_y[self.selected_variables]
         # end if
 
+        if self.mode_matrix == "csr":
+            tensor_x = to_sparse_csr_tensor(tensor_x)
+            tensor_y = to_sparse_csr_tensor(tensor_y)
+        # end if
+
         return tensor_x, tensor_y
     
     # --------------------------------------
@@ -190,7 +202,8 @@ class FileBackendSensorSampleBasedDataset(BaseFileBackendDataset, BaseSensorSTDa
             path_pair_parent_dir=new_path_pair_parent_dir,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix
         )
     
     def get_dimension_data_space(self) -> ty.Tuple[int, ...]:
@@ -243,12 +256,14 @@ class FileBackendSensorSampleBasedDataset(BaseFileBackendDataset, BaseSensorSTDa
             path_pair_parent_dir=files_train,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array)
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix)
         dataset_test = FileBackendSensorSampleBasedDataset(
             path_pair_parent_dir=files_test,
             file_name_x=self.file_name_x,
             file_name_y=self.file_name_y,
-            key_name_array=self.key_name_array            
+            key_name_array=self.key_name_array,
+            mode_matrix=self.mode_matrix
         )
         
         return Return_split_train_and_test(
